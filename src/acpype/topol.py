@@ -274,6 +274,7 @@ class AbstractTopol(abc.ABC):
         self.gmxSplitNames: list = []
         self.merge: bool = False
         self.gmx4: bool = False
+        self.ffa: bool = False
         self.sorted: bool = False
         self.chiral: bool = False
         self.outTopols: list = []
