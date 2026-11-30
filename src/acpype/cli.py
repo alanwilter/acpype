@@ -169,7 +169,10 @@ def main(
     gmx4: Annotated[bool, typer.Option("-z", "--gmx4", help="write RB dihedrals for old GMX 4.0")] = False,
     ffa: Annotated[
         bool,
-        typer.Option("--ffa", help="also write a GROMACS force field addon (name.ffa) for pdb2gmx -ffa"),
+        typer.Option(
+            "--ffa",
+            help="also write a GROMACS force field addon (name.ffa) for pdb2gmx -ffa (GROMACS 2027+, experimental)",
+        ),
     ] = False,
     cnstop: Annotated[
         bool, typer.Option("-t", "--cnstop", help="write CNS topology with allhdg-like parameters (experimental)")
@@ -265,6 +268,11 @@ def main(
 
     if direct and not amb2gmxF:
         raise typer.BadParameter("option -u is only meaningful in 'amb2gmx' mode (args '-p' and '-x')")
+
+    if ffa and outtop not in (OutTopol.all, OutTopol.gmx):
+        raise typer.BadParameter(
+            "option --ffa writes the GROMACS addon next to the GROMACS topologies; use '-o gmx' or '-o all'"
+        )
 
     acpypeFailed = False
     if amb2gmxF:

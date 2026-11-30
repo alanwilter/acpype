@@ -4,6 +4,18 @@ All notable changes to ACPYPE. Versions are dates, `YYYY.M.D`, stamped at releas
 by `scripts/ver_today.sh`. This file starts at the first release after the long gap
 that followed 2023.10.27.
 
+## [Unreleased]
+
+### Added
+
+- `--ffa` writes a GROMACS force field addon (`<name>.ffa/`) next to the GROMACS
+  topologies: the atom types, bonded type tables and residue topology of one ligand
+  residue as an extension of a base force field, for
+  `gmx pdb2gmx -ff <base> -ffa <name>` (GROMACS 2027 and later; experimental). The
+  addon declares the AMBER-family base force fields it can be used with and carries
+  only the solute's types and interactions, so it cannot override the base force
+  field's water or ions.
+
 ## [2026.11.25] - 2026-11-25
 
 Packaging. OpenBabel now comes from its official wheels, so a Linux `pip install acpype`
