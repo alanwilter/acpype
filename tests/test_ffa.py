@@ -95,6 +95,7 @@ def test_addon_files_are_written(janitor: list[str]) -> None:
         "forcefield-addon.itp",
         "ffbonded.itp",
         "K11.rtp",
+        "K11.hdb",
         "README.txt",
     ):
         assert (addon / name).is_file(), f"missing {name}"
@@ -320,3 +321,105 @@ def test_addon_rejects_duplicate_ligand_copies(janitor: list[str]) -> None:
     molecule.atomsGromacs = [*molecule.atomsGromacs, *copies]
     with pytest.raises(UnsupportedTopologyError, match="exactly one solute residue"):
         write_ffa(molecule)
+
+
+def test_rtp_atom_names_are_unique(janitor: list[str]) -> None:
+    """The residue topology lists every atom name exactly once."""
+    molecule, addon = write_addon("K11")
+    janitor.append(molecule.absHomeDir)
+    names = [line.split()[0] for line in parse_sections(addon / "K11.rtp")["atoms"]]
+    assert len(names) == len(set(names))
+
+
+def test_hdb_covers_every_hydrogen(janitor: list[str]) -> None:
+    """The hydrogen database covers every ligand hydrogen with entries pdb2gmx can apply."""
+    molecule, addon = write_addon("K11")
+    janitor.append(molecule.absHomeDir)
+    lines = [line for line in (addon / "K11.hdb").read_text().splitlines() if line.strip()]
+    # The GROMACS hdb reader does not support comments.
+    assert not any(line.lstrip().startswith(";") for line in lines)
+    res, count = lines[0].split("\t")
+    assert res == "K11"
+    entries = [line.split("\t") for line in lines[1 : 1 + int(count)]]
+    assert len(entries) == int(count)
+    # Number of control atoms per hydrogen addition type (GROMACS ncontrol[]).
+    n_control = {1: 3, 2: 3, 3: 3, 4: 3, 5: 4, 6: 3}
+    solute = solute_atoms(molecule)
+    n_hydrogens = len([a for a in solute if a.atomName.startswith("H")])
+    assert sum(int(e[0]) for e in entries) == n_hydrogens
+    # K11's hydrogen names already follow the <stem><number> convention.
+    assert not (addon / "K11.arn").exists()
+    rtp = parse_sections(addon / "K11.rtp")
+    rtp_names = {line.split()[0] for line in rtp["atoms"]}
+    bonded = {}
+    for line in rtp["bonds"]:
+        first, second = line.split()[:2]
+        bonded.setdefault(first, set()).add(second)
+        bonded.setdefault(second, set()).add(first)
+    for e in entries:
+        n_h, h_type, stem, node = int(e[0]), int(e[1]), e[2], e[3]
+        assert 1 <= h_type <= 6 and n_h >= 1
+        # nh tp stem atom + the control atoms of the type
+        assert len(e) == 3 + n_control[h_type]
+        assert node in rtp_names
+        assert all(control in rtp_names for control in e[4:])
+        if n_h == 1:
+            # A single-hydrogen entry names the atom itself.
+            assert stem in bonded.get(node, set())
+        else:
+            # Multi-hydrogen entries give a stem; pdb2gmx matches the <stem><number>
+            # names bonded to the attachment atom in the residue topology.
+            matches = [n for n in bonded.get(node, set()) if n.startswith(stem) and n[len(stem) :].isdigit()]
+            assert len(matches) == n_h
+
+
+def test_rename_hydrogens_renames_letter_suffixed_groups() -> None:
+    """Groups whose names do not follow <stem><number> are renamed to H<heavy><n>."""
+    from acpype.ffa import _rename_hydrogens
+
+    atoms = {"LIG": [("C5", "c3", 0.0), ("H5A", "h1", 0.0), ("H5E", "h1", 0.0), ("C4", "c3", 0.0)]}
+    bonds = {"LIG": [(1, 2), (1, 3), (1, 4)]}
+    impropers = {"LIG": [("C5", "H5A", "C4", "H5E")]}
+    warns: list[str] = []
+    atoms, impropers, renames = _rename_hydrogens(atoms, bonds, impropers, warns.append)
+    assert renames == {"LIG": {"H5A": "H51", "H5E": "H52"}}
+    assert [at[0] for at in atoms["LIG"]] == ["C5", "H51", "H52", "C4"]
+    assert impropers["LIG"] == [("C5", "H51", "C4", "H52")]
+    assert warns == []
+    assert len({at[0] for at in atoms["LIG"]}) == len(atoms["LIG"])
+
+
+def test_rename_hydrogens_keeps_names_unique_across_groups() -> None:
+    """Renaming several groups never produces duplicate atom names in the residue."""
+    from acpype.ffa import _rename_hydrogens
+
+    atoms = {
+        "LIG": [
+            ("C5", "c3", 0.0),
+            ("H5A", "h1", 0.0),
+            ("H5E", "h1", 0.0),
+            ("C12", "c3", 0.0),
+            ("H12A", "h1", 0.0),
+            ("H12E", "h1", 0.0),
+        ]
+    }
+    bonds = {"LIG": [(1, 2), (1, 3), (4, 5), (4, 6)]}
+    warns: list[str] = []
+    atoms, _, renames = _rename_hydrogens(atoms, bonds, None, warns.append)
+    names = [at[0] for at in atoms["LIG"]]
+    assert len(names) == len(set(names))
+    assert renames == {"LIG": {"H5A": "H51", "H5E": "H52", "H12A": "H121", "H12E": "H122"}}
+    assert warns == []
+
+
+def test_rename_hydrogens_skips_clashing_group() -> None:
+    """A group whose new names clash with atoms of the residue is skipped with a warning."""
+    from acpype.ffa import _rename_hydrogens
+
+    atoms = {"LIG": [("C5", "c3", 0.0), ("H5A", "h1", 0.0), ("H5E", "h1", 0.0), ("C4", "c3", 0.0), ("H51", "h1", 0.0)]}
+    bonds = {"LIG": [(1, 2), (1, 3), (4, 5)]}
+    warns: list[str] = []
+    atoms, _, renames = _rename_hydrogens(atoms, bonds, None, warns.append)
+    assert renames == {}
+    assert [at[0] for at in atoms["LIG"]] == ["C5", "H5A", "H5E", "C4", "H51"]
+    assert len(warns) == 1 and "H5A" in warns[0]

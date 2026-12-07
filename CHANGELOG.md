@@ -14,7 +14,9 @@ that followed 2023.10.27.
   `gmx pdb2gmx -ff <base> -ffa <name>` (GROMACS 2027 and later; experimental). The
   addon declares the AMBER-family base force fields it can be used with and carries
   only the solute's types and interactions, so it cannot override the base force
-  field's water or ions.
+  field's water or ions. The addon carries a hydrogen database (``<name>.hdb``) and, when
+  hydrogen names had to be adjusted to its convention, atom renaming data (``<name>.arn``),
+  so ``gmx pdb2gmx`` rebuilds the ligand's hydrogens in structures that lack them.
 
 ## [2026.11.25] - 2026-11-25
 

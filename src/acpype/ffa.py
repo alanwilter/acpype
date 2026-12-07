@@ -34,6 +34,16 @@ The addon carries:
     The residue topology: atom names, types and charges plus the bonded
     interaction connectivity (atom names only; parameters are resolved
     from the type tables above).
+``<residue>.hdb``
+    Hydrogen database entries for the residue, written when it carries
+    hydrogens, so ``gmx pdb2gmx`` rebuilds them in structures that lack
+    them; multi-hydrogen entries carry the name stem of the residue
+    topology, which pdb2gmx matches against the topology's ``<stem><number>``
+    atom names.
+``<residue>.arn``
+    Atom renaming data, written only when hydrogen names had to be adjusted
+    to the convention of the hydrogen database, so that input structures
+    keeping the original names are translated by pdb2gmx.
 
 Everything the addon carries belongs to the solute: atom types, bonded
 types and interactions of solvent or counter ions are left to the base
@@ -42,6 +52,7 @@ force field, so that the addon priority cannot override them.
 
 import math
 import os
+import re
 
 from acpype import __version__
 from acpype.errors import UnsupportedTopologyError
@@ -87,6 +98,350 @@ def _sigma_epsilon(a_type):
 def _canonical(types: tuple):
     """Return the lexicographically smaller of a type tuple and its reverse."""
     return min(types, types[::-1])
+
+
+def _common_prefix(names):
+    """Longest common prefix of the given strings (empty when they share none)."""
+    if not names:
+        return ""
+    prefix = names[0]
+    for name in names[1:]:
+        while not name.startswith(prefix):
+            prefix = prefix[:-1]
+            if not prefix:
+                return ""
+    return prefix
+
+
+def _hdb_common_prefix(names):
+    """Name stem of a hydrogen group for a hydrogen database entry.
+
+    Multi-hydrogen entries of the hydrogen database name their hydrogens with
+    a shared stem plus a number, and pdb2gmx matches the ``<stem><number>``
+    atom names in the residue topology, so the stem is the common prefix of
+    names of the form ``<stem><digits>`` (e.g. HB for HB1/HB2).
+    """
+    if len(names) == 1:
+        return names[0]
+    prefix = _common_prefix(names)
+    if not prefix:
+        return None
+    if any(not name[len(prefix) :].isdigit() for name in names):
+        return None
+    return prefix
+
+
+def _hdb_control_atom(node, candidates, forward, reverse):
+    """Pick one control atom for a hydrogen database entry from the candidates.
+
+    A candidate that starts with the same letter as the node and carries a
+    number is preferred (so C5 is chosen as the reference for C6), otherwise
+    the candidate with the most heavy-atom links is used.
+    """
+    if re.search(r".\d", node):
+        for candidate in candidates:
+            if re.search(r".\d", candidate) and candidate[0] == node[0]:
+                return candidate
+    best, count = None, 0
+    for candidate in candidates:
+        links = len(forward.get(candidate, [])) + len(reverse.get(candidate, []))
+        if links > count:
+            best, count = candidate, links
+    return best
+
+
+def _hdb_descent(j, node, forward, reverse):
+    """Candidates for the second control atom from the neighbours of the first.
+
+    Excludes j itself and the atom the hydrogens are attached to, which would
+    otherwise make the control atoms coincide.
+    """
+    return [x for x in forward.get(j, []) + reverse.get(j, []) if x not in (j, node)]
+
+
+def _hdb_controls(node, forward, reverse):
+    """The two primary control atoms (j and k) of a hydrogen database entry.
+
+    Follows the heavy-atom bond graph around the atom the hydrogens are
+    attached to; when that atom has a single heavy neighbour, the neighbour's
+    own neighbours are used (e.g. for a hydroxyl group).
+    """
+    fh = forward.get(node, [])
+    rb = reverse.get(node, [])
+    if fh and rb:
+        return _hdb_control_atom(node, fh, forward, reverse), _hdb_control_atom(node, rb, forward, reverse)
+    if fh:
+        j = _hdb_control_atom(node, fh, forward, reverse)
+        rest = [x for x in fh if x != j]
+        if rest:
+            return j, _hdb_control_atom(node, rest, forward, reverse)
+        return j, _hdb_control_atom(j, _hdb_descent(j, node, forward, reverse), forward, reverse)
+    if rb:
+        j = _hdb_control_atom(node, rb, forward, reverse)
+        rest = [x for x in rb if x != j]
+        if rest:
+            return j, _hdb_control_atom(node, rest, forward, reverse)
+        return j, _hdb_control_atom(j, _hdb_descent(j, node, forward, reverse), forward, reverse)
+    return None, None
+
+
+def _hdb_ring_planar(node, heavy_neighbours, hydrogen_counts):
+    """Whether the hydrogen-bearing atom is an sp2 carbon of a conjugated ring.
+
+    Recognised from conjugation: a carbon carrying a single hydrogen with two
+    heavy neighbours and no improper term to mark sp2 (aromatic and olefinic
+    CH groups in force fields whose residue topologies keep planarity through
+    dihedrals). A node qualifies when it lies in a 5- or 6-membered ring in
+    which most atoms have fewer connections than their normal valence (an
+    aromatic ring; a saturated pyranose-type ring does not qualify).
+    """
+    valences = {"C": 4, "N": 3, "O": 2, "S": 2}
+    ring_neighbours = {a: [x for x in xs if x[0] not in ("-", "+")] for a, xs in heavy_neighbours.items()}
+
+    def unsaturated(atom):
+        return hydrogen_counts.get(atom, 0) + len(ring_neighbours.get(atom, [])) < valences.get(atom[0], 4)
+
+    for size in (5, 6):
+        stack = [(start, (node, start)) for start in ring_neighbours.get(node, [])]
+        while stack:
+            current, path = stack.pop()
+            if len(path) == size:
+                if node in ring_neighbours.get(current, []) and 2 * sum(unsaturated(a) for a in path) > size:
+                    return True
+                continue
+            for nxt in ring_neighbours.get(current, []):
+                if nxt != node and nxt not in path:
+                    stack.append((nxt, (*path, nxt)))
+    return False
+
+
+def _hdb_hydrogen_type(element, n_hydrogens, n_links, planar=False):
+    """Hydrogen addition method of the GROMACS hydrogen database (types 1-6).
+
+    Maps the local environment of a hydrogen-carrying atom onto the addition
+    methods documented in the pdb2gmx manual; combinations that cannot be
+    constructed with the available methods return None.
+    """
+    if element in ("O", "S"):
+        # A sulfhydryl hydrogen is constructed like a hydroxyl one, as in the
+        # shipped amino acid hydrogen databases (CYS: "1 2 HG SG CB CA").
+        return 2 if n_hydrogens == 1 else None
+    if element == "N":
+        if n_hydrogens == 1:
+            return 1
+        if n_links == 1:
+            if n_hydrogens == 2:
+                return 3
+            if n_hydrogens == 3:
+                return 4
+        return None
+    if element == "C":
+        if n_hydrogens == 1:
+            # Three heavy neighbours give the tetrahedral construction; with
+            # two, an sp2 centre (marked by an improper term, e.g. aromatic and
+            # olefinic CH) uses the planar construction as the shipped
+            # databases do, whereas a carbon with an open valence is
+            # constructed like a hydroxyl hydrogen; a single neighbour uses
+            # that single-hydrogen approximation as well, which the GROMACS
+            # documentation recommends for other uncovered cases.
+            if n_links == 2:
+                return 1 if planar else 2
+            return {3: 5, 1: 2}.get(n_links)
+        if n_hydrogens == 2:
+            if n_links == 1:
+                return 3
+            if n_links == 2:
+                return 6
+            return None
+        if n_hydrogens == 3 and n_links == 1:
+            return 4
+        return None
+    return None
+
+
+def _rename_hydrogens(atoms, bonds, impropers, warn):
+    """Rename hydrogen atoms whose names the hydrogen database cannot express.
+
+    For groups of more than one hydrogen on the same heavy atom, pdb2gmx
+    matches names as ``<stem><number>`` in the residue topology, so names
+    carrying letter suffixes (such as H5A/H5E) make such groups impossible to
+    rebuild. The affected groups are renamed to ``H<heavy><number>``, where
+    ``<heavy>`` is the name of the attached heavy atom without its leading C
+    (C5 -> H51/H52); the atom data and the improper definitions are adjusted
+    in place accordingly, and the mapping of the original names is returned so
+    that it can be written as .arn renaming data for structures that still use
+    them. Groups that already follow the convention and single hydrogens are
+    left untouched; groups whose new names clash with other atoms of the
+    residue are skipped with a warning.
+
+    Args:
+        atoms: dict of residue name to lists of (atom name, atom type, charge)
+            tuples in residue topology order; entries are replaced in place.
+        bonds: dict of residue name to lists of 1-based index pairs defining
+            the bonds.
+        impropers: dict of residue name to lists of atom-name quartets used
+            for the sp2 detection; adjusted in place (may be None).
+        warn: callable receiving the warning messages.
+
+    Returns:
+        tuple of (atoms, impropers, renames), renames maps residue names to
+        dicts of {original name: new name}.
+    """
+    renames = {}
+    for res in atoms:
+        entries = atoms[res]
+        names = [at[0] for at in entries]
+        hydrogens = {}
+        for pair in bonds.get(res, []):
+            first, second = names[pair[0] - 1], names[pair[1] - 1]
+            if first.startswith("H") and not second.startswith("H"):
+                hydrogens.setdefault(second, []).append(first)
+            elif second.startswith("H") and not first.startswith("H"):
+                hydrogens.setdefault(first, []).append(second)
+        rename_map = {}
+        for node, h_names in hydrogens.items():
+            if len(h_names) < 2 or _hdb_common_prefix(h_names) is not None:
+                continue
+            base = "H" + (node[1:] if node[0] == "C" else node)
+            new_names = [f"{base}{k + 1}" for k in range(len(h_names))]
+            if any(new_name in names and new_name not in h_names for new_name in new_names):
+                warn(
+                    f"Cannot rename the hydrogens {h_names} on {node} in residue {res} to {new_names}: "
+                    "name conflict within the residue; these hydrogens cannot be reconstructed from "
+                    "the hydrogen database.\n"
+                )
+                continue
+            for old_name, new_name in zip(h_names, new_names, strict=True):
+                rename_map[old_name] = new_name
+        if not rename_map:
+            continue
+        atoms[res] = [(rename_map.get(at[0], at[0]), *at[1:]) for at in entries]
+        if impropers is not None and res in impropers:
+            impropers[res] = [tuple(rename_map.get(name, name) for name in imp) for imp in impropers[res]]
+        renames[res] = rename_map
+    return atoms, impropers, renames
+
+
+def _rtp_to_hdb(atoms, bonds, impropers, warn):
+    """Hydrogen database entries for the residue topology data.
+
+    The hydrogen atoms present in the atom data determine how they have to be
+    re-created in structures that lack them: for every heavy atom carrying
+    hydrogens an entry lists their number, the construction method, the name
+    stem taken from the actual names, the atom itself and the control atoms
+    that anchor the construction. Groups that cannot be represented
+    (unsupported environment, hydrogen on a connection atom, hydrogen names
+    not following the ``<stem><number>`` convention) are skipped with a
+    warning.
+
+    Args:
+        atoms: dict of residue name to lists of (atom name, atom type, charge)
+            tuples in residue topology order, as adjusted by _rename_hydrogens.
+        bonds: dict of residue name to lists of 1-based index pairs defining
+            the bonds.
+        impropers: dict of residue name to lists of atom-name quartets; used
+            to recognise sp2 centres, for which single hydrogens are built
+            planar (may be None).
+        warn: callable receiving the warning messages.
+
+    Returns:
+        dict of residue name to lists of entry tuples
+        (number of hydrogens, type, stem, atom, j, k[, extra]).
+    """
+    hdb = {}
+    for res in atoms:
+        names = [at[0] for at in atoms[res]]
+        planar_atoms = set()
+        if impropers is not None and res in impropers:
+            for imp in impropers[res]:
+                planar_atoms.update(imp)
+        hydrogen_counts = {}
+        forward, reverse, hydrogens = {}, {}, {}
+        for pair in bonds.get(res, []):
+            first, second = names[pair[0] - 1], names[pair[1] - 1]
+            if first.startswith("H") and not second.startswith("H"):
+                hydrogens.setdefault(second, []).append(first)
+            elif second.startswith("H") and not first.startswith("H"):
+                hydrogens.setdefault(first, []).append(second)
+            elif not (first.startswith("H") or second.startswith("H")):
+                forward.setdefault(first, []).append(second)
+                reverse.setdefault(second, []).append(first)
+        for heavy in set(list(forward) + list(reverse)):
+            hydrogen_counts[heavy] = 0
+        for heavy, h_names in hydrogens.items():
+            hydrogen_counts[heavy] = len(h_names)
+        forward_keys = set(list(forward) + list(reverse))
+        entries = []
+        for node, h_names in hydrogens.items():
+            if "-" in node or "+" in node:
+                warn(
+                    f"No hydrogen database entries generated for residue {res}: hydrogen attached "
+                    f"to the connection atom {node}.\n"
+                )
+                break
+            prefix = _hdb_common_prefix(h_names)
+            if prefix is None:
+                warn(
+                    f"Skipping the hydrogen group on {node} in residue {res}: the names {h_names} do "
+                    "not follow the <stem><number> convention of the hydrogen database.\n"
+                )
+                continue
+            neighbors = list(dict.fromkeys(forward.get(node, []) + reverse.get(node, [])))
+            planar = node in planar_atoms
+            if not planar and node[0] == "C" and len(h_names) == 1 and len(neighbors) == 2:
+                heavy_neighbours = {
+                    a: list(dict.fromkeys(forward.get(a, []) + reverse.get(a, []))) for a in forward_keys
+                }
+                planar = _hdb_ring_planar(node, heavy_neighbours, hydrogen_counts)
+            h_type = _hdb_hydrogen_type(node[0], len(h_names), len(neighbors), planar)
+            if h_type is None:
+                warn(
+                    f"Cannot construct a hydrogen database entry for {len(h_names)} hydrogen(s) on "
+                    f"{node} with {len(neighbors)} heavy neighbour(s) in residue {res}: the combination "
+                    "is not supported by the hydrogen database.\n"
+                )
+                continue
+            j, k = _hdb_controls(node, forward, reverse)
+            extra = None
+            if h_type == 5:
+                remaining = [n for n in neighbors if n not in (j, k)]
+                if remaining:
+                    extra = remaining[0]
+            control_atoms = [node, j, k] + ([extra] if extra is not None else [])
+            if any(c is None for c in control_atoms) or len(set(control_atoms)) != len(control_atoms):
+                warn(
+                    f"Not enough distinct control atoms for the hydrogen group on {node} in residue {res}; skipping.\n"
+                )
+                continue
+            entries.append((len(h_names), h_type, prefix, node, j, k) + ((extra,) if extra is not None else ()))
+        if entries:
+            hdb[res] = entries
+    return hdb
+
+
+def _hdb_lines(entries):
+    """Hydrogen database file lines for the entries of one or more residues.
+
+    The GROMACS hdb reader does not support comments: every non-blank line is
+    parsed as a residue entry, so no header comment may be written.
+    """
+    lines = []
+    for res, res_entries in entries.items():
+        lines.append(f"{res}\t{len(res_entries)}\n")
+        for entry in res_entries:
+            lines.append("\t".join(str(field) for field in entry) + "\n")
+    return lines
+
+
+def _arn_lines(residue, rename_map):
+    """Atom renaming file lines translating the original hydrogen names."""
+    lines = [
+        "; renaming of hydrogen atoms adjusted by ACPYPE for the hydrogen database\n",
+        "; residue   original   gromacs\n",
+    ]
+    for old_name, new_name in sorted(rename_map.items()):
+        lines.append(f"{residue:8s} {old_name:9s} {new_name}\n")
+    return lines
 
 
 def write_ffa(mol):
@@ -309,6 +664,40 @@ def write_ffa(mol):
             )
     write("ffbonded.itp", bonded)
 
+    # Hydrogen database (.hdb) and, when hydrogen names had to be adjusted to
+    # its convention, atom renaming (.arn) data: pdb2gmx rebuilds the hydrogens
+    # of structures that lack them from these entries, using the names of the
+    # residue topology written below.
+    name_index = {a.id: i for i, a in enumerate(solute_atoms, start=1)}
+    atoms_data = {residue: [(a.atomName, a.atomType.atomTypeName, a.charge) for a in solute_atoms]}
+    bonds_data = {
+        residue: [(name_index[b.atoms[0].id], name_index[b.atoms[1].id]) for b in mol.bonds if in_solute(b.atoms)]
+    }
+    impropers_data = {
+        residue: [tuple(a.atomName for a in dih.atoms) for dih in mol.improperDihedrals if in_solute(dih.atoms)]
+    }
+    atoms_data, impropers_data, renames = _rename_hydrogens(atoms_data, bonds_data, impropers_data, mol.printWarn)
+    hdb_entries = _rtp_to_hdb(atoms_data, bonds_data, impropers_data[residue] or None, mol.printWarn)
+    if hdb_entries:
+        write(f"{residue}.hdb", _hdb_lines(hdb_entries))
+    rename_map = renames.get(residue, {})
+    if rename_map:
+        write(f"{residue}.arn", _arn_lines(residue, rename_map))
+
+    def rtp_name(atom) -> str:
+        """Atom name as written into the residue topology, after hydrogen renaming."""
+        return rename_map.get(atom.atomName, atom.atomName)
+
+    # The residue topology requires unique atom names; _rename_hydrogens keeps them
+    # unique by skipping groups whose new names would clash, so this only guards
+    # against bugs in the renaming.
+    final_names = [rtp_name(a) for a in solute_atoms]
+    if len(set(final_names)) != len(final_names):
+        raise UnsupportedTopologyError(
+            f"hydrogen renaming produced duplicate atom names in residue {residue}; "
+            "the residue topology requires unique atom names"
+        )
+
     # <residue>.rtp: residue topology referencing the types above by name.
     rtp = [
         stamp,
@@ -320,7 +709,7 @@ def write_ffa(mol):
         ";name   atomtype   charge    cgenr\n",
     ]
     for atom in solute_atoms:
-        rtp.append(f" {atom.atomName:<6s} {atom.atomType.atomTypeName:<6s} {atom.charge:10.6f}   {atom.cgnr}\n")
+        rtp.append(f" {rtp_name(atom):<6s} {atom.atomType.atomTypeName:<6s} {atom.charge:10.6f}   {atom.cgnr}\n")
 
     def emit_section(header: str, items):
         if not items:
@@ -329,8 +718,8 @@ def write_ffa(mol):
         for combo in items:
             rtp.append("  " + "  ".join(f"{name:<6s}" for name in combo) + "\n")
 
-    bonds = sorted({tuple(_atom_name(a) for a in b.atoms) for b in mol.bonds if in_solute(b.atoms)})
-    angles = sorted({tuple(_atom_name(a) for a in ang.atoms) for ang in mol.angles if in_solute(ang.atoms)})
+    bonds = sorted({tuple(rtp_name(a) for a in b.atoms) for b in mol.bonds if in_solute(b.atoms)})
+    angles = sorted({tuple(rtp_name(a) for a in ang.atoms) for ang in mol.angles if in_solute(ang.atoms)})
     emit_section("bonds", bonds)
     emit_section("angles", angles)
 
@@ -339,7 +728,7 @@ def write_ffa(mol):
     for dih in mol.properDihedralsGmx45:
         if not in_solute(dih[0]):
             continue
-        combo = tuple(_atom_name(a) for a in dih[0])
+        combo = tuple(rtp_name(a) for a in dih[0])
         if combo in seen_quartets:
             continue
         seen_quartets.add(combo)
@@ -351,7 +740,7 @@ def write_ffa(mol):
     for dih_atoms in [dih.atoms for dih in mol.improperDihedrals] + [dih[0] for dih in mol.properDihedralsAlphaGamma]:
         if not in_solute(dih_atoms):
             continue
-        combo = tuple(_atom_name(a) for a in dih_atoms)
+        combo = tuple(rtp_name(a) for a in dih_atoms)
         if combo in seen_quartets:
             continue
         seen_quartets.add(combo)
@@ -373,6 +762,9 @@ def write_ffa(mol):
             "The ligand residue in the input structure must be named "
             f"{residue!r}.\n"
             "\n"
+            f"The addon carries a hydrogen database ({residue}.hdb) so that pdb2gmx\n"
+            "can rebuild the ligand's hydrogens in structures that lack them.\n"
+            "\n"
             "compatibility.dat lists the base force fields this addon was validated\n"
             "against (AMBER-family defaults: combination rule 2, fudgeLJ 0.5,\n"
             "fudgeQQ 1/1.2). To use a custom AMBER-based force field, check the\n"
@@ -381,7 +773,3 @@ def write_ffa(mol):
     )
 
     mol.printMess(f"Force field addon written to {addon_dir}\n")
-
-
-def _atom_name(atom) -> str:
-    return atom.atomName
