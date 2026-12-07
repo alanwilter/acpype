@@ -83,6 +83,10 @@ COMPATIBLE_FORCE_FIELDS = (
 # parameters. GAFF's lowercase names do not collide.
 COLLIDING_ATOM_TYPE_SETS = ("amber", "amber2")
 
+# Safety valve for the hydrogen renaming: the first free index of the form
+# <base><number> is searched up to here.
+_RENAME_MAX_INDEX = 100000
+
 
 def _sigma_epsilon(a_type):
     """Sigma (nm) and epsilon (kJ/mol) from AMBER A/B coefficients."""
@@ -271,8 +275,9 @@ def _rename_hydrogens(atoms, bonds, impropers, warn):
     in place accordingly, and the mapping of the original names is returned so
     that it can be written as .arn renaming data for structures that still use
     them. Groups that already follow the convention and single hydrogens are
-    left untouched; groups whose new names clash with other atoms of the
-    residue are skipped with a warning.
+    left untouched; candidate names taken by other atoms of the residue are
+    skipped in favour of the next free index, so a group is renamed unless the
+    index limit is exhausted.
 
     Args:
         atoms: dict of residue name to lists of (atom name, atom type, charge)
@@ -299,18 +304,30 @@ def _rename_hydrogens(atoms, bonds, impropers, warn):
             elif second.startswith("H") and not first.startswith("H"):
                 hydrogens.setdefault(first, []).append(second)
         rename_map = {}
+        taken = set(names)
         for node, h_names in hydrogens.items():
             if len(h_names) < 2 or _hdb_common_prefix(h_names) is not None:
                 continue
             base = "H" + (node[1:] if node[0] == "C" else node)
-            new_names = [f"{base}{k + 1}" for k in range(len(h_names))]
-            if any(new_name in names and new_name not in h_names for new_name in new_names):
+            # Take the first free indices after the conventional base: names already
+            # used by other atoms of the residue are skipped, so even a degenerate
+            # input (e.g. the element-symbol names tleap produces from a PDB whose
+            # hydrogens are all called "H") still gets a hydrogen database entry.
+            new_names = []
+            candidate = 1
+            while len(new_names) < len(h_names) and candidate <= _RENAME_MAX_INDEX:
+                name = f"{base}{candidate}"
+                if name not in taken:
+                    new_names.append(name)
+                candidate += 1
+            if len(new_names) < len(h_names):
                 warn(
-                    f"Cannot rename the hydrogens {h_names} on {node} in residue {res} to {new_names}: "
-                    "name conflict within the residue; these hydrogens cannot be reconstructed from "
-                    "the hydrogen database.\n"
+                    f"Cannot rename the hydrogens {h_names} on {node} in residue {res}: no free "
+                    f"names of the form {base}<number> within {_RENAME_MAX_INDEX}; these hydrogens "
+                    "cannot be reconstructed from the hydrogen database.\n"
                 )
                 continue
+            taken.update(new_names)
             for old_name, new_name in zip(h_names, new_names, strict=True):
                 rename_map[old_name] = new_name
         if not rename_map:

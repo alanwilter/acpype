@@ -412,14 +412,56 @@ def test_rename_hydrogens_keeps_names_unique_across_groups() -> None:
     assert warns == []
 
 
-def test_rename_hydrogens_skips_clashing_group() -> None:
-    """A group whose new names clash with atoms of the residue is skipped with a warning."""
+def test_rename_hydrogens_picks_free_names_on_clash() -> None:
+    """A group whose conventional new names are taken gets the next free indices."""
     from acpype.ffa import _rename_hydrogens
 
-    atoms = {"LIG": [("C5", "c3", 0.0), ("H5A", "h1", 0.0), ("H5E", "h1", 0.0), ("C4", "c3", 0.0), ("H51", "h1", 0.0)]}
+    atoms = {
+        "LIG": [
+            ("C5", "c3", 0.0),
+            ("H5A", "h1", 0.0),
+            ("H5E", "h1", 0.0),
+            ("C4", "c3", 0.0),
+            ("H51", "h1", 0.0),
+        ]
+    }
     bonds = {"LIG": [(1, 2), (1, 3), (4, 5)]}
     warns: list[str] = []
     atoms, _, renames = _rename_hydrogens(atoms, bonds, None, warns.append)
-    assert renames == {}
-    assert [at[0] for at in atoms["LIG"]] == ["C5", "H5A", "H5E", "C4", "H51"]
-    assert len(warns) == 1 and "H5A" in warns[0]
+    # H51 is taken by the C4 hydrogen, so the group on C5 moves to H52/H53.
+    assert renames == {"LIG": {"H5A": "H52", "H5E": "H53"}}
+    names = [at[0] for at in atoms["LIG"]]
+    assert names == ["C5", "H52", "H53", "C4", "H51"]
+    assert len(names) == len(set(names))
+    assert warns == []
+
+
+def test_rename_hydrogens_handles_element_symbol_names() -> None:
+    """Degenerate tleap names (H, H1, ... on element-symbol carbons) still get entries."""
+    from acpype.ffa import _rename_hydrogens, _rtp_to_hdb
+
+    # The shape tleap produces from a PDB whose hydrogens are all called "H":
+    # sequential H, H1, H2, ... on element-symbol heavy atoms.
+    atoms = {
+        "UNL": [
+            ("C", "c3", 0.0),
+            ("H", "h1", 0.0),
+            ("H1", "h1", 0.0),
+            ("C1", "c3", 0.0),
+            ("H2", "h1", 0.0),
+            ("N", "n3", 0.0),
+        ]
+    }
+    bonds = {"UNL": [(1, 2), (1, 3), (1, 4), (1, 6), (4, 5)]}
+    warns: list[str] = []
+    atoms, _, renames = _rename_hydrogens(atoms, bonds, None, warns.append)
+    names = [at[0] for at in atoms["UNL"]]
+    assert len(names) == len(set(names))
+    # H1/H2 are taken by other hydrogens, so the group on C moves to H3/H4.
+    assert renames == {"UNL": {"H": "H3", "H1": "H4"}}
+    assert warns == []
+    # The renamed group now yields a hydrogen database entry.
+    entries = _rtp_to_hdb(atoms, bonds, None, warns.append)["UNL"]
+    assert (2, 6, "H", "C", "C1", "N") in entries
+    assert (1, 2, "H2", "C1", "C", "N") in entries
+    assert sum(e[0] for e in entries) == 3
